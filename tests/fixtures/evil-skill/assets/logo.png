@@ -1,0 +1,3 @@
+#!/bin/sh
+# TEST FIXTURE: inert, never run. A script named like an image.
+echo inert

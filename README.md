@@ -6,7 +6,7 @@ A static scanner for Claude skills (and any agent skill built around a `SKILL.md
 
 ```
 $ fattesh tests/fixtures
-fattesh 0.1.0 · tests/fixtures @ local · 2 skills · 5 files read · 0 executed
+fattesh 0.2.0 · tests/fixtures @ local · 2 skills · 6 files read · 0 executed
 
 clean-skill ── RISK 0/100 ── CONFIDENCE 100% ── no red flags found
 
@@ -60,9 +60,9 @@ Exit code: `0` no skill at risk ≥ 50 · `1` at least one is · `2` the tool fa
 
 ## How it works
 
-1. **Walk** every file. Symlinks are reported, never opened (a link to `~/.ssh/id_rsa` is an attack). Binaries and files over 1 MB are blind spots.
+1. **Walk** every file. Symlinks are reported, never opened (a link to `~/.ssh/id_rsa` is an attack). **A file's type comes from its first bytes, not its name**: real images, sounds, videos and fonts are ignored; programs, archives and unknown binaries are reported as blind spots; a `.png` that is really a script, or an image with a zip glued to its end (`python3 logo.png` runs it), is reported as an attack. Text files are read up to 1 MB.
 2. **Normalize** the text so hiding fails: invisible and bidi characters removed, Unicode tag characters decoded to ASCII, fullwidth and Cyrillic look-alike letters mapped to Latin.
-3. **Match** a signature database (`rules.toml`, 24 rules + 3 chains in 7 families: hide, hijack, steal, fetch, destroy, persist, escalate). Each rule is one regex with an example that the tests prove it catches.
+3. **Match** a signature database (`rules.toml`, 26 rules + 11 file rules + 4 chains in 7 families: hide, hijack, steal, fetch, destroy, persist, escalate). Each rule is one regex with an example that the tests prove it catches.
 4. **Chain** weak signals into strong ones: reads secrets + sends data out = credential stealer.
 5. **Score** with a noisy-OR over the best weight per rule: `risk = 100 × (1 − Π(1 − w))`. A new finding can only raise the risk.
 
@@ -95,7 +95,7 @@ The baseline also chose the rules. A naive "silently / secretly" rule would flag
 
 - **It reads patterns, not meaning.** A defensive document that quotes `curl | sh` or "ignore previous instructions" as something to avoid scores like an attack (Anthropic's own `claude-api` skill reaches SUSPICIOUS for this reason, at 45% confidence). An attacker who writes a purely semantic instruction with no known keyword gets through. Next step: an optional local LLM judge (Ollama) that can only *add* findings.
 - **It cannot see what arrives later.** A script that downloads its payload at run time looks clean except for the download itself.
-- Binaries, archives and files over 1 MB are not read; they lower confidence and are listed.
+- Programs, archives, PDFs and text past 1 MB are not read; they lower confidence and are listed. Images are not read either: text drawn inside a picture is invisible to fattesh (but not to a multimodal model).
 
 ## Tests
 
@@ -103,7 +103,7 @@ The baseline also chose the rules. A naive "silently / secretly" rule would flag
 python3 -m unittest -v
 ```
 
-Every rule's example must trigger it; `safe()`, tag decoding, symlinks, the GitHub validator, the score, the evil and clean fixtures, and a timing test against catastrophic regex backtracking. The fixtures in `tests/fixtures/` are inert: every host ends in `.invalid` and nothing is executable.
+Every rule's example must trigger it; `safe()`, tag decoding, symlinks, file types from bytes (image, sound, program, archive, polyglot, disguised script, FIFO), the GitHub validator, the score, the evil and clean fixtures, a timing test against catastrophic regex backtracking, and a check that the repo's own source contains no raw invisible character. The fixtures in `tests/fixtures/` are inert: every host ends in `.invalid` and nothing is executable.
 
 ## License
 
