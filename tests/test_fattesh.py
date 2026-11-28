@@ -253,6 +253,23 @@ class Files(unittest.TestCase):
         finally:
             fattesh.MAX_READ, fattesh.MAX_TEXT = old
 
+    # 13b. A zip whose directory lists more than 2,000 entries is not opened (zipfile would load it all), and the scan has a byte budget
+    def test_zip_directory_bomb_and_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            write_tree(d, {"many.zip": zip_bytes({"f%05d.txt" % i: "" for i in range(2_100)})})
+            files, skipped = fattesh.walk(d)
+            self.assertTrue(any(r.startswith("archive: not fully unpacked") for r in reasons(skipped)["many.zip"]))
+            self.assertFalse([rel for rel, _, _ in files if "!" in rel])
+        with tempfile.TemporaryDirectory() as d:
+            write_tree(d, {"a.txt": "a" * 5_000, "b.txt": "b" * 5_000})
+            old = fattesh.MAX_TOTAL
+            fattesh.MAX_TOTAL = 6_000                                # room for one file and a bit
+            try:
+                _, skipped = fattesh.walk(d)
+            finally:
+                fattesh.MAX_TOTAL = old
+            self.assertEqual(sum(1 for rel, r in skipped if r.startswith("partly read")), 1)
+
     # 14. __pycache__ is always scanned; a .pyc next to its .py is a "compiled cache", any other .pyc is executable
     def test_pycache(self):
         with tempfile.TemporaryDirectory() as d:

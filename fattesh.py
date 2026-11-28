@@ -29,11 +29,12 @@ import zipfile
 import zlib
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 RULES = Path(__file__).resolve().parent / "rules.toml"          # loaded from the tool's own folder, never from the scanned one
 MAX_READ = 64_000_000                                           # bytes read from one file (or unpacked from one archive); the rest is a blind spot
 MAX_TEXT = 16_000_000                                           # bytes of a text file scanned line by line; the rest still gets the strings view
 MAX_MEMBERS = 2_000                                             # files looked at inside one archive
+MAX_TOTAL = 256_000_000                                         # bytes read in one scan: a hostile repo cannot exhaust memory
 TAIL = 131_072                                                  # a zip end record sits in the last ~64 KB of a file
 EXCERPT = 120                                                   # characters shown around a match
 SHOW = 5                                                        # findings shown per rule per skill
@@ -245,6 +246,9 @@ def unpack(data):
                     budget -= len(b)
                     members.append((m.name, b, m.size))
     elif inner.startswith(b"PK") or b"PK\x05\x06" in inner[-TAIL:]:
+        end = inner.rfind(b"PK\x05\x06", max(0, len(inner) - TAIL))   # zipfile loads the whole directory at once: check its size first
+        if end < 0 or b"PK\x06\x06" in inner[-TAIL:] or int.from_bytes(inner[end + 10:end + 12], "little") > MAX_MEMBERS:
+            return [], [], False                                # zip64 or more than 2,000 entries: a directory bomb, not unpacked
         with zipfile.ZipFile(io.BytesIO(inner)) as z:
             for i, info in enumerate(z.infolist()):
                 if i >= MAX_MEMBERS or budget <= 0:
@@ -279,6 +283,8 @@ def link_reason(path, root_real):
 
 # 2g. Decide how to scan the bytes of one file, or of one file inside an archive
 def add_bytes(rel, ext, data, end, size, files, skipped, path=None, depth=0):
+    if path is not None and ".git" in Path(rel).parts and data[:4] in (b"DIRC", b"CGPH", b"MIDX"):
+        return                                                  # git's own index and commit graphs, proven by their bytes
     if data.startswith(LFS_HEADER):                             # a real LFS pointer is tiny and strict; anything else is a disguise
         if size < 1024 and LFS_POINTER.fullmatch(data):
             script = ext in TEXT_EXT or os.path.basename(rel) == "SKILL.md"
@@ -339,7 +345,10 @@ def add_bytes(rel, ext, data, end, size, files, skipped, path=None, depth=0):
 
 
 # 2h. Read one regular file
-def read_file(path, rel, files, skipped):
+def read_file(path, rel, files, skipped, budget):
+    if budget[0] <= 0:                                          # the whole scan read its limit: the rest is listed, not read
+        skipped.append((rel, "partly read: the scan's 256 MB budget was used up before this file"))
+        return
     try:
         st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode):                        # a FIFO or a device never ends: report it, never open it
@@ -347,7 +356,7 @@ def read_file(path, rel, files, skipped):
             return
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "rb") as f:
-            data = f.read(MAX_READ)                             # the whole file, up to 64 MB
+            data = f.read(min(MAX_READ, budget[0]))             # the whole file, up to 64 MB and within the scan budget
             end = data[-TAIL:]
             if st.st_size > len(data):                          # a bigger file: also read its end, for the zip check
                 f.seek(max(0, st.st_size - TAIL))
@@ -355,6 +364,7 @@ def read_file(path, rel, files, skipped):
     except OSError as e:                                        # no permission, a file that vanished: a blind spot, not a crash
         skipped.append((rel, "unreadable: " + (e.strerror or str(e))))
         return
+    budget[0] -= len(data)
     add_bytes(rel, path.suffix.lower(), data, end, st.st_size, files, skipped, path=path)
 
 
@@ -362,6 +372,7 @@ def read_file(path, rel, files, skipped):
 def walk(root, clone=False):
     files = []      # (path, text, mode): mode is "text" (line numbers) or "strings" (readable runs of a binary)
     skipped = []    # (path, reason): not (fully) read, or lying about its type
+    budget = [MAX_TOTAL]                                        # bytes left to read in this scan
     root_real = os.path.realpath(root)
 
     def onerror(e):                                             # a folder that cannot be listed is a blind spot, never silence
@@ -385,7 +396,7 @@ def walk(root, clone=False):
             if path.is_symlink():                               # a link can point at ~/.ssh/id_rsa: report it, never open it
                 skipped.append((rel, link_reason(path, root_real)))
             elif not (in_git and GIT_OBJECT.fullmatch(name)):   # git objects and packs: compressed history, not the skill
-                read_file(path, rel, files, skipped)
+                read_file(path, rel, files, skipped, budget)
     return files, skipped
 
 
