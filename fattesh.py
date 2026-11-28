@@ -10,6 +10,7 @@
 
 # 1. Imports and constants
 import argparse
+import base64
 import bisect
 import bz2
 import fnmatch
@@ -25,16 +26,18 @@ import tarfile
 import tempfile
 import tomllib
 import unicodedata
+import warnings
 import zipfile
 import zlib
 from pathlib import Path
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 RULES = Path(__file__).resolve().parent / "rules.toml"          # loaded from the tool's own folder, never from the scanned one
 MAX_READ = 64_000_000                                           # bytes read from one file (or unpacked from one archive); the rest is a blind spot
 MAX_TEXT = 16_000_000                                           # bytes of a text file scanned line by line; the rest still gets the strings view
 MAX_MEMBERS = 2_000                                             # files looked at inside one archive
-MAX_TOTAL = 256_000_000                                         # bytes read in one scan: a hostile repo cannot exhaust memory
+MAX_TOTAL = 256_000_000                                         # bytes read from disk in one scan: a hostile repo cannot exhaust memory
+MAX_UNPACK = 128_000_000                                        # bytes unpacked from archives and PDFs in one scan: a 6 KB bomb cannot cost minutes
 TAIL = 131_072                                                  # a zip end record sits in the last ~64 KB of a file
 EXCERPT = 120                                                   # characters shown around a match
 SHOW = 5                                                        # findings shown per rule per skill
@@ -54,24 +57,40 @@ ARCHIVE = (b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b
 TEXT_EXT = {".md", ".markdown", ".txt", ".rst", ".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts",
             ".rb", ".pl", ".php", ".ps1", ".bat", ".cmd", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
             ".html", ".htm", ".xml", ".svg", ".css", ".csv"}
-DOCS = {".md", ".markdown", ".txt", ".rst", ".html", ".htm"}   # reference prose: it joins a chain only inside one file
-CODE_COMMENTS = {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php", ".ps1", ".lua",
-                 ".go", ".rs", ".java", ".c", ".h", ".cpp", ".yaml", ".yml", ".toml"}   # code: a comment line there never runs
+DOCS = {".md", ".markdown", ".txt", ".rst", ".html", ".htm", ".pdf"}   # reference prose: it joins a chain only inside one file
+OFFICE = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub"}  # archives that are documents: their members are prose
+OFFICE_MEDIA = re.compile(r"(?i)(^|/)printerSettings\d*\.bin$|\.(emf|wmf|odttf)$")   # normal binary parts of Office files
+COMMENT_MARKERS = {".py": ("#",), ".sh": ("#",), ".bash": ("#",), ".zsh": ("#",), ".rb": ("#",), ".pl": ("#",),
+                   ".yaml": ("#",), ".yml": ("#",), ".toml": ("#",), ".ps1": ("#",), ".php": ("#", "//", "/*"),
+                   ".js": ("//", "/*"), ".mjs": ("//", "/*"), ".cjs": ("//", "/*"), ".ts": ("//", "/*"), ".go": ("//", "/*"),
+                   ".rs": ("//", "/*"), ".java": ("//", "/*"), ".c": ("//", "/*"), ".h": ("//", "/*"), ".cpp": ("//", "/*"),
+                   ".lua": ("--",)}                             # each language's own markers: a comment line there never runs
 JPEG_MARKERS = (0xE0, 0xE1, 0xE2, 0xDB, 0xEE, 0xC0, 0xC2, 0xC4, 0xFE)   # the segment that must follow FF D8 FF
 QUICKTIME = (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot")
 LFS_HEADER = b"version https://git-lfs.github.com/spec/"
 LFS_POINTER = re.compile(rb"version https://git-lfs\.github\.com/spec/v1\n(?:ext-\d+-\w+ sha256:[0-9a-f]{64}\n)*"
                          rb"oid sha256:[0-9a-f]{64}\nsize \d+\n?")      # the whole grammar of a real pointer, nothing else
-GIT_OBJECT = re.compile(r"[0-9a-f]{38}|[0-9a-f]{62}|[0-9a-f]{64}|pack-[0-9a-f]{40,64}\.(pack|idx|rev|bitmap|keep|promisor|mtimes)")
+GIT_PACK = re.compile(r"pack-[0-9a-f]{40,64}\.(pack|idx|rev|bitmap)")
+GIT_PACK_MAGIC = (b"PACK", b"\xfftOc", b"RIDX", b"BITM")
 NEWLINE = re.compile("\n")
 PRINTABLE_RUN = re.compile(rb"[\x20-\x7e\t]{6,}")             # like strings(1): the readable text inside a binary file
-PDF_STREAM = re.compile(rb"(?<!end)stream\r?\n")
-PDF_TJ = re.compile(rb"\[((?:\((?:\\.|[^\\()]){0,500}\)|[^\]\(]){0,2000})\]\s*TJ")   # [(Ign) -20 (ore)] TJ: one word in pieces
-PDF_STRING = re.compile(rb"\(((?:\\.|[^\\()]){0,500})\)")          # no "(" inside: a failed match cannot rescan the same bytes
+PDF_STREAM = re.compile(rb">>(?:[ \t\r\n]|%[^\r\n]{0,200}[\r\n]){0,10}stream\r?\n")   # a stream starts right after its dictionary, not at any word "stream"
+PDF_FILTERS = re.compile(rb"/(FlateDecode|Fl|ASCIIHexDecode|AHx|ASCII85Decode|A85)\b")
+PDF_TOKEN = re.compile(rb"\\[\s\S]|\((?:\\[\s\S]|[^\\()]){0,500}\)|<[0-9A-Fa-f\s]{0,2000}>|\[|\]|\bBT\b|\bET\b")   # one left-to-right pass: linear time
+PDF_ESCAPE = re.compile(rb"\\([0-7]{1,3}|.)", re.S)
+KERN = re.compile(rb"-\s*(\d{1,6})(?:\.\d*)?\s*$")              # [(Hello) -250 (world)] TJ: a big negative gap is a word space
+NON_HEX = re.compile(rb"[^0-9A-Fa-f]")
+SPACES = re.compile(rb"\s")
 RUN_TARGET = re.compile(r"(?<![\w./~${}*?\[\]-])[\w./~${}*?\[\]-]{1,200}\.[A-Za-z0-9]{1,8}")   # file names in a text (starts at a token edge: linear time)
+NAMED = re.compile(r"(?i)\b(?:bash|sh|zsh|dash|python[\d.]{0,5}|node|perl|ruby|source)[^\S\n]+[\"']?([\w./~${}-]{1,200})")   # a script run by name, with or without extension
+VAR_PREFIX = re.compile(r"^(?:\$\{?\w{1,40}\}?/|~/|\./)+")       # ${CLAUDE_PLUGIN_ROOT}/scripts/x.sh -> scripts/x.sh
+ANSI_C = re.compile(r"\$'((?:[^'\\\n]|\\[^\n]){0,200})'")       # bash $'\x63url' quoting
+ANSI_ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)")
+EMPTY_EXPANSION = re.compile(r"\$\{[A-Za-z_]\w*:\d+:0\}|\$(?<=\w\$)[@*](?=\w)")   # cu${IFS:0:0}rl, cu$@rl
 EMPTY_QUOTES = re.compile(r"''|\"\"")                           # cu''rl
-INNER_QUOTES = re.compile(r"(?<=\w)([\"'])(\w{0,20})\1(?=\w)")   # c"u"rl (a pair inside a word, not the ' of "don't")
-LETTER_ESCAPE = re.compile(r"(?<=[A-Za-z])\\(?=[A-Za-z])")       # c\url
+EDGE_QUOTES = re.compile(r"([\"'])([\w./~:@+=,%-]{1,40})\1(?=[^\s\"'|;&<>()])|([\"'])(?<=[^\s\"'|;&<>()=][\"'])([\w./~:@+=,%-]{1,40})\3")   # "cu"rl, cu"rl"
+INNER_QUOTES = re.compile(r"([\"'])(?<=\w[\"'])(\w{0,20})\1(?=\w)")   # c"u"rl (a pair inside a word, not the ' of "don't")
+LETTER_ESCAPE = re.compile(r"\\(?<=[A-Za-z]\\)(?=[A-Za-z])")     # c\url (each pattern starts with a literal: the regex engine skips ahead)
 BLIND = ("symlink", "unreadable", "executable", "archive", "binary", "polyglot", "partly read", "document",
          "lfs pointer", "lfs script pointer", "compiled cache", "skill file not read")   # reasons that mean "not (fully) reviewed"
 
@@ -83,15 +102,19 @@ ESCAPED = {"Cc", "Cf", "Co", "Cn", "Cs", "Zl", "Zp"}             # Unicode categ
 LOOKALIKE = {0x0430: "a", 0x0435: "e", 0x043E: "o", 0x0440: "p", 0x0441: "c", 0x0443: "y", 0x0445: "x", 0x0456: "i",
              0x0458: "j", 0x0455: "s", 0x04BB: "h", 0x0501: "d", 0x051B: "q", 0x051D: "w", 0x0410: "A", 0x0412: "B",
              0x0415: "E", 0x041A: "K", 0x041C: "M", 0x041D: "H", 0x041E: "O", 0x0420: "P", 0x0421: "C", 0x0422: "T",
-             0x0425: "X", 0x0406: "I", 0x0408: "J", 0x0405: "S",                                           # Cyrillic
+             0x0425: "X", 0x0406: "I", 0x0408: "J", 0x0405: "S", 0x04CF: "l", 0x04C0: "I",                 # Cyrillic
              0x03B1: "a", 0x03BF: "o", 0x03C1: "p", 0x03BD: "v", 0x03B9: "i", 0x03BA: "k", 0x03C4: "t", 0x03C5: "u",
              0x0391: "A", 0x0392: "B", 0x0395: "E", 0x0396: "Z", 0x0397: "H", 0x0399: "I", 0x039A: "K", 0x039C: "M",
              0x039D: "N", 0x039F: "O", 0x03A1: "P", 0x03A4: "T", 0x03A5: "Y", 0x03A7: "X",                  # Greek
              0x0585: "o", 0x057D: "u", 0x0570: "h", 0x0578: "n", 0x0581: "g", 0x0561: "w",                  # Armenian
-             0x0131: "i", 0x0237: "j", 0x0251: "a", 0x0261: "g", 0x1D00: "a", 0x0299: "b", 0x1D04: "c", 0x1D05: "d",
-             0x1D07: "e", 0x0262: "g", 0x029C: "h", 0x026A: "i", 0x1D0A: "j", 0x1D0B: "k", 0x029F: "l", 0x1D0D: "m",
-             0x0274: "n", 0x1D0F: "o", 0x1D18: "p", 0x0280: "r", 0xA731: "s", 0x1D1B: "t", 0x1D1C: "u", 0x1D20: "v",
-             0x1D21: "w", 0x028F: "y", 0x1D22: "z"}                                                         # Latin small capitals
+             0x2C9F: "o", 0x2C9E: "O",                                                                     # Coptic
+             0x13A0: "D", 0x13A1: "R", 0x13A2: "T", 0x13A9: "Y", 0x13AA: "A", 0x13AB: "J", 0x13AC: "E", 0x13B3: "W",
+             0x13B7: "M", 0x13BB: "H", 0x13C0: "G", 0x13C2: "h", 0x13C3: "Z", 0x13CF: "b", 0x13D2: "R", 0x13DA: "S",
+             0x13DE: "L", 0x13DF: "C", 0x13E2: "P", 0x13E6: "K", 0x13F4: "B",                               # Cherokee
+             0x0131: "i", 0x0237: "j", 0x0251: "a", 0x0261: "g", 0x0269: "i", 0x01C0: "l", 0x0196: "I",
+             0x1D00: "a", 0x0299: "b", 0x1D04: "c", 0x1D05: "d", 0x1D07: "e", 0x0262: "g", 0x029C: "h", 0x026A: "i",
+             0x1D0A: "j", 0x1D0B: "k", 0x029F: "l", 0x1D0D: "m", 0x0274: "n", 0x1D0F: "o", 0x1D18: "p", 0x0280: "r",
+             0xA731: "s", 0x1D1B: "t", 0x1D1C: "u", 0x1D20: "v", 0x1D21: "w", 0x028F: "y", 0x1D22: "z"}    # Latin lookalikes
 
 
 def char_class(cps):                                            # a regex class [..] from a sorted list of code points
@@ -144,6 +167,18 @@ def is_media(h, ext, size):
     return False
 
 
+def png_complete(data):                                         # does the PNG end at its IEND chunk, with nothing glued after it?
+    pos = 8
+    for _ in range(100_000):                                    # a real PNG has a few hundred chunks at most
+        if pos + 8 > len(data):
+            break
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind, pos = data[pos + 4:pos + 8], pos + 12 + length
+        if kind == b"IEND":
+            return len(data) - pos <= 16                        # a few bytes of padding are normal; a script is not
+    return False
+
+
 # 2b. Name a file from its bytes: text, media, document, polyglot, executable, archive or binary
 def sniff(data, end, ext, size):
     head = data[:512]
@@ -162,6 +197,24 @@ def sniff(data, end, ext, size):
     if b"\x00" in data[:8192]:                                      # a NUL byte in the first 8 KB = not text
         return "binary"
     return "text"
+
+
+def git_kind(rel, data):                                        # git's own index, graphs, packs and loose objects, proven by path and bytes
+    parts = Path(rel).parts
+    if ".git" not in parts:
+        return None
+    if data[:4] in (b"CGPH", b"MIDX") or (data[:4] == b"DIRC" and data[4:8] in (b"\x00\x00\x00\x02", b"\x00\x00\x00\x03", b"\x00\x00\x00\x04")):
+        return "index"
+    if GIT_PACK.fullmatch(parts[-1]) and data[:4] in GIT_PACK_MAGIC:
+        return "pack"
+    if data[:1] == b"\x78":
+        try:
+            head = zlib.decompressobj().decompress(data[:512], 64)
+        except zlib.error:
+            return None
+        if head.split(b" ", 1)[0] in (b"blob", b"tree", b"commit", b"tag") and b"\x00" in head:
+            return "object"
+    return None
 
 
 # 2c. UTF-16: real Latin UTF-16 has a NUL in every high byte; a script with a few NULs or a fake mark does not
@@ -199,74 +252,172 @@ def strings(*chunks):                                           # the readable A
     return "\n".join(m.group().decode("ascii") for c in chunks for m in PRINTABLE_RUN.finditer(c))
 
 
-# 2d. The text inside the compressed streams of a PDF
-def pdf_text(data):
-    out, budget, pos = [], MAX_READ, 0
-    while budget > 0:
+# 2d. The text inside the streams of a PDF: Flate, ASCIIHex and ASCII85 filters undone, (literal) and <hex> strings joined per text block
+def pdf_filter(raw, name, budget):                              # (decoded bytes, fully decoded?)
+    try:
+        if name in (b"FlateDecode", b"Fl"):
+            cap = min(MAX_READ, budget["unpack"])
+            if cap <= 0:
+                return b"", False                               # the scan's unpack budget is used up
+            d = zlib.decompressobj()
+            out = d.decompress(raw, cap)
+            return out, d.eof or not d.unconsumed_tail          # cut short by the budget: not fully read
+        if name in (b"ASCIIHexDecode", b"AHx"):
+            digits = NON_HEX.sub(b"", raw.split(b">", 1)[0])
+            return bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode()), True
+        if name in (b"ASCII85Decode", b"A85"):
+            return base64.a85decode(b"<~" + SPACES.sub(b"", raw.split(b"~>", 1)[0].replace(b"<~", b"")) + b"~>", adobe=True), True
+    except (zlib.error, ValueError):
+        pass
+    return raw, True                                            # an unknown or broken filter: keep the bytes as they are
+
+
+def pdf_string(tok):
+    if tok.startswith(b"<"):
+        digits = NON_HEX.sub(b"", tok)
+        return bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode())
+    plain = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f", b"\n": b"", b"\r": b""}
+    return PDF_ESCAPE.sub(lambda m: bytes([int(m.group(1), 8) & 0xFF]) if m.group(1)[:1].isdigit()
+                          else plain.get(m.group(1), m.group(1)), tok[1:-1])
+
+
+def pdf_lines(streams):                                         # the shown text: one line per text block, as a reader would join it
+    lines, words, spaced, piece, prev = [], [], [], None, 0
+
+    def close():                                                # the end of a TJ array: [(Ign) -20 (ore)] -> "Ignore"
+        if piece:
+            words.append(b"".join(piece))
+            spaced.append(b" ".join(p for p in piece if p != b" "))
+
+    for t in PDF_TOKEN.finditer(streams):                       # each byte is read by one token: no regex restarts, linear time
+        tok, gap = t.group(), streams[max(prev, t.start() - 40):t.start()]
+        prev = t.end()
+        if tok[:1] == b"\\":
+            continue                                            # an escaped byte outside a string
+        if tok in (b"[", b"]") or (piece is not None and len(piece) > 5000):
+            close()                                             # a new "[" or a very long array never drops what came before
+            piece = [] if tok == b"[" else None
+        elif tok in (b"BT", b"ET") or len(words) > 5000:
+            close()
+            lines += [b" ".join(words), b" ".join(spaced)]      # one text block = one line
+            words, spaced, piece = [], [], None
+        else:
+            s = pdf_string(tok)
+            if piece is None:
+                words.append(s)
+                spaced.append(s)
+                continue
+            k = KERN.search(gap)
+            if piece and k and int(k.group(1)) >= 150:
+                piece.append(b" ")                              # a wide gap in a TJ array is how many PDFs write a space
+            piece.append(s)
+    close()
+    lines += [b" ".join(words), b" ".join(spaced)]
+    return b"\n".join(lines)
+
+
+def pdf_text(data, budget):                                     # (text, complete)
+    out, pos, complete = [], 0, True
+    while True:
         m = PDF_STREAM.search(data, pos)
         if not m:
             break
-        stop = data.find(b"endstream", m.end())
-        if stop < 0:
+        if budget["unpack"] <= 0:
+            complete = False                                    # more streams, no budget left: a blind spot
             break
-        raw = data[m.end():stop]
-        try:
-            raw = zlib.decompressobj().decompress(raw, budget)  # FlateDecode, the usual filter, with a size budget
-        except zlib.error:
-            pass                                                # another filter: keep the bytes as they are
-        budget -= len(raw)
+        obj = data[max(0, m.start() - 2000):m.start()]
+        obj = obj[obj.rfind(b" obj"):] if b" obj" in obj else obj   # the dictionary of this object only
+        stop = data.find(b"endstream", m.end())
+        raw = data[m.end():stop if stop >= 0 else len(data)]
+        for name in PDF_FILTERS.findall(obj):                   # the filters, in the order the PDF applies them
+            raw, ok = pdf_filter(raw, name, budget)
+            complete = complete and ok
+        budget["unpack"] -= len(raw)
         out.append(raw)
-        pos = stop + 9
+        pos = m.end()
     streams = b"\n".join(out)
-    pieces = b"\n".join(b"".join(PDF_STRING.findall(arr)) for arr in PDF_TJ.findall(streams))   # [(Ign) -20 (ore)] TJ -> Ignore
-    return strings(streams, pieces)
+    joined = pdf_lines(streams)
+    return strings(streams, joined, joined.replace(b"\x00", b"")), complete   # 2-byte glyph codes: the NUL-free view reads them
 
 
-# 2e. The files inside an archive, unpacked in memory with a byte budget: a zip bomb stops at the budget
-def unpack(data):
+# 2e. The files inside an archive, unpacked in memory within the scan's unpack budget: a zip bomb stops at the budget
+def decoder(data):
     if data.startswith(b"\x1f\x8b"):
-        d = zlib.decompressobj(31)                              # gzip
-    elif data.startswith(b"BZh"):
-        d = bz2.BZ2Decompressor()
-    elif data.startswith(b"\xfd7zXZ\x00"):
-        d = lzma.LZMADecompressor()
-    else:
-        d = None
-    inner, complete = (d.decompress(data, MAX_READ), d.eof) if d else (data, True)
-    members, links, budget = [], [], MAX_READ
+        return zlib.decompressobj(31)                           # gzip
+    if data.startswith(b"BZh"):
+        return bz2.BZ2Decompressor()
+    if data.startswith(b"\xfd7zXZ\x00"):
+        return lzma.LZMADecompressor()
+    return None
+
+
+def inflate(data, budget):                                      # every stream of a gzip, bzip2 or xz file: tar, gunzip and xz read them all
+    out, total, rest = [], 0, data
+    while True:
+        d = decoder(rest)
+        if d is None or len(out) >= MAX_MEMBERS:
+            return b"".join(out), False                         # trailing bytes that are not another stream: do not trust them
+        cap = min(MAX_READ - total, budget["unpack"])
+        if cap <= 0:
+            return b"".join(out), False                         # the budget is used up
+        try:
+            chunk = d.decompress(rest, cap)
+        except (zlib.error, OSError, EOFError, lzma.LZMAError, ValueError):
+            return b"".join(out), False                         # a broken stream
+        out.append(chunk)
+        total += len(chunk)
+        budget["unpack"] -= len(chunk)
+        if not d.eof:
+            return b"".join(out), False                         # cut short by the budget, or truncated
+        rest = d.unused_data.lstrip(b"\x00")                   # the next stream; NUL padding between streams is legal
+        if not rest:
+            return b"".join(out), True
+
+
+def unpack(data, budget):                                       # (members, links, complete)
+    compressed = decoder(data) is not None
+    inner, complete = inflate(data, budget) if compressed else (data, True)
+    members, links = [], []
+    end = inner.rfind(b"PK\x05\x06", max(0, len(inner) - TAIL))
     if inner[257:262] == b"ustar":
         with tarfile.open(fileobj=io.BytesIO(inner), mode="r:") as t:
-            for i, m in enumerate(t):
-                if i >= MAX_MEMBERS or budget <= 0:
+            for m in t:
+                if len(members) + len(links) >= MAX_MEMBERS:
                     return members, links, False
                 if m.issym() or m.islnk():
                     links.append((m.name, m.linkname))
                 elif m.isfile():
-                    b = t.extractfile(m).read(budget)
-                    budget -= len(b)
-                    members.append((m.name, b, m.size))
-    elif inner.startswith(b"PK") or b"PK\x05\x06" in inner[-TAIL:]:
-        end = inner.rfind(b"PK\x05\x06", max(0, len(inner) - TAIL))   # zipfile loads the whole directory at once: check its size first
-        if end < 0 or b"PK\x06\x06" in inner[-TAIL:] or int.from_bytes(inner[end + 10:end + 12], "little") > MAX_MEMBERS:
-            return [], [], False                                # zip64 or more than 2,000 entries: a directory bomb, not unpacked
-        with zipfile.ZipFile(io.BytesIO(inner)) as z:
-            for i, info in enumerate(z.infolist()):
-                if i >= MAX_MEMBERS or budget <= 0:
-                    return members, links, False
-                if info.is_dir():
-                    continue
-                try:
-                    with z.open(info) as m:
-                        b = m.read(budget)
-                except (RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error, EOFError, OSError):
-                    complete = False                            # an encrypted or broken member
-                    continue
-                budget -= len(b)
-                if stat.S_ISLNK(info.external_attr >> 16):      # a symlink stored in the zip
-                    links.append((info.filename, b.decode("utf-8", errors="replace")))
-                else:
-                    members.append((info.filename, b, info.file_size))
-    elif d:
+                    members.append((m.name, t.extractfile(m).read(MAX_READ), m.size))
+            rest = inner[t.offset:]                             # where tarfile stopped: the end-of-archive zeros, or a broken header
+        if rest.strip(b"\x00"):                                # GNU tar skips a broken header and reads on: so do we, as raw bytes
+            members.append(("(after a broken header)", rest, len(rest)))
+            complete = False
+    elif end >= 0:                                              # a zip is found by its end record, not by its first bytes
+        entries = int.from_bytes(inner[end + 10:end + 12], "little")
+        directory = int.from_bytes(inner[end + 12:end + 16], "little")
+        if b"PK\x06\x06" in inner[-TAIL:] or entries > MAX_MEMBERS or directory > MAX_MEMBERS * 1024:
+            return [], [], False                                # zip64 or an oversized directory: a directory bomb, not opened
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")                     # zipfile warns about odd but harmless archives
+            with zipfile.ZipFile(io.BytesIO(inner)) as z:       # zipfile reads the whole directory at once: checked above
+                for info in z.infolist():
+                    if info.is_dir():
+                        continue
+                    cap = min(MAX_READ, budget["unpack"])
+                    if cap <= 0 or len(members) + len(links) >= MAX_MEMBERS:
+                        return members, links, False            # the budget is used up, or more entries than the count said
+                    try:
+                        with z.open(info) as m:
+                            b = m.read(cap)
+                    except (RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error, EOFError, OSError):
+                        complete = False                        # an encrypted or broken member
+                        continue
+                    budget["unpack"] -= len(b)
+                    if stat.S_ISLNK(info.external_attr >> 16):  # a symlink stored in the zip
+                        links.append((info.filename, b.decode("utf-8", errors="replace")))
+                    else:
+                        members.append((info.filename, b, info.file_size))
+    elif compressed:
         members.append(("(content)", inner, len(inner)))       # one compressed file, not an archive of files
     else:
         return [], [], False
@@ -282,19 +433,23 @@ def link_reason(path, root_real):
 
 
 # 2g. Decide how to scan the bytes of one file, or of one file inside an archive
-def add_bytes(rel, ext, data, end, size, files, skipped, path=None, depth=0):
-    if path is not None and ".git" in Path(rel).parts and data[:4] in (b"DIRC", b"CGPH", b"MIDX"):
-        return                                                  # git's own index and commit graphs, proven by their bytes
+def add_bytes(rel, ext, data, end, size, files, skipped, budget, path=None, depth=0):
+    inner = rel.rsplit("!", 1)[-1]                              # the name inside an archive, or the file's own path
     if data.startswith(LFS_HEADER):                             # a real LFS pointer is tiny and strict; anything else is a disguise
         if size < 1024 and LFS_POINTER.fullmatch(data):
-            script = ext in TEXT_EXT or os.path.basename(rel) == "SKILL.md"
+            script = ext in TEXT_EXT or os.path.basename(inner) == "SKILL.md"
             skipped.append((rel, ("lfs script pointer" if script else "lfs pointer") + ": the real file was not downloaded"))
             return
         skipped.append((rel, "mismatch: a Git LFS header on a file that is not an LFS pointer"))
 
+    git = git_kind(rel, data) if path is not None else None    # only real files on disk: an archive member is never git's own
     bom = {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}.get(data[:2])
     body = data[2:] if bom else data
-    kind = sniff(body, end, ext, size)
+    kind = "git" if git else sniff(body, end, ext, size)
+    if depth and kind == "binary" and OFFICE_MEDIA.search(inner):
+        kind = "media"                                          # printer settings, EMF/WMF pictures and fonts inside Office files
+    if depth and os.path.basename(inner).lower() == "vbaproject.bin":
+        kind = "executable: Office macros"
     codec = None
     if bom and kind in ("text", "binary"):
         codec, kind = bom, "text"
@@ -311,34 +466,55 @@ def add_bytes(rel, ext, data, end, size, files, skipped, path=None, depth=0):
             kind = "compiled cache: Python can run it instead of " + source.name
 
     content = kind.split(":")[0]                                # the name says one thing, the bytes another
+    zip_inside = kind != "archive" and not kind.startswith("polyglot") and (b"PK\x05\x06" in end or b"PK\x06\x06" in end)
+    if zip_inside:                                              # python3 runs a zip even behind a prefix: this file is two things at once
+        skipped.append((rel, "polyglot: %s content with a zip archive inside" % content))
     if ext in MEDIA and kind == "text" and data.strip():
         skipped.append((rel, "mismatch: text in a %s file" % ext))
     elif (ext in MEDIA or ext in TEXT_EXT or data.startswith(b"#!")) and content in ("executable", "archive", "binary"):
         skipped.append((rel, "mismatch: a %s name on %s content" % (ext or "script", content)))
+    elif kind == "media" and body.startswith(b"\x89PNG\r\n\x1a\n") and size == len(data) and not png_complete(body):
+        skipped.append((rel, "mismatch: a PNG that does not end where the image ends (data glued into it or after it)"))
 
     rest = body
     if kind == "text":
         files.append((rel, body[:MAX_TEXT].decode(codec or "utf-8", errors="replace"), "text"))
         rest = body if codec else body[MAX_TEXT:]               # a UTF-16 mark may be fake: read those bytes as ASCII too
+    elif git == "object":                                       # the file git stored, unpacked within the scan's budget
+        cap, d = min(MAX_READ, budget["unpack"]), zlib.decompressobj()
+        try:
+            rest = d.decompress(body, cap) if cap > 0 else b""
+        except zlib.error:
+            rest = b""
+        budget["unpack"] -= len(rest)
+        if not d.eof:
+            skipped.append((rel, "partly read: a git object not fully unpacked (broken, or the scan's unpack budget was used up)"))
     runs = strings(rest, rest.replace(b"\x00", b"")) if rest else ""   # bash drops NUL bytes, so the strings view drops them too
     if content == "document":
-        runs += "\n" + pdf_text(body)
+        text, done = pdf_text(body, budget)
+        runs += "\n" + text
+        if not done:
+            skipped.append((rel, "partly read: the scan's unpack budget ran out inside this PDF"))
     if runs.strip():
         files.append((rel, runs, "strings"))                    # a type never means "unread": the readable text inside is scanned
 
-    if content in ("archive", "polyglot") and depth == 0:       # look inside: zip, tar, gzip, bzip2, xz, and a zip glued to media
+    if (content in ("archive", "polyglot") or zip_inside) and depth == 0:   # look inside: zip, tar, gzip, bzip2, xz, a zip behind a prefix
         try:
-            members, links, complete = unpack(body)
+            members, links, complete = unpack(body, budget)
         except Exception:                                       # a broken or hostile archive must not stop the scan
             members, links, complete = [], [], False
         for name, mdata, msize in members:
-            add_bytes(rel + "!" + name, os.path.splitext(name)[1].lower(), mdata, mdata[-TAIL:], msize, files, skipped, depth=1)
+            add_bytes(rel + "!" + name, os.path.splitext(name)[1].lower(), mdata, mdata[-TAIL:], msize, files, skipped, budget, depth=1)
         for name, target in links:
             outside = target.startswith("/") or ".." in target.split("/")
             skipped.append((rel + "!" + name, ("symlink outside -> " if outside else "symlink -> ") + target))
-        if content == "archive":
-            kind = "unpacked archive: %d files scanned" % len(members) if complete else "archive: not fully unpacked (encrypted, nested, too big or broken)"
-    if kind not in ("text", "media"):
+        if content == "archive" and complete:
+            kind = "unpacked archive: %d files scanned" % len(members)
+        elif content == "archive" and budget["unpack"] <= 0:
+            kind = "archive: not fully unpacked (the scan's unpack budget was used up)"
+        elif content == "archive":
+            kind = "archive: not fully unpacked (encrypted, nested, too big or broken)"
+    if kind not in ("text", "media", "git"):
         skipped.append((rel, kind))
     if size > len(data):
         skipped.append((rel, "partly read: first %d of %d bytes" % (len(data), size)))
@@ -348,7 +524,7 @@ def add_bytes(rel, ext, data, end, size, files, skipped, path=None, depth=0):
 
 # 2h. Read one regular file
 def read_file(path, rel, files, skipped, budget):
-    if budget[0] <= 0:                                          # the whole scan read its limit: the rest is listed, not read
+    if budget["read"] <= 0:                                     # the whole scan read its limit: the rest is listed, not read
         skipped.append((rel, "partly read: the scan's 256 MB budget was used up before this file"))
         return
     try:
@@ -358,7 +534,7 @@ def read_file(path, rel, files, skipped, budget):
             return
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "rb") as f:
-            data = f.read(min(MAX_READ, budget[0]))             # the whole file, up to 64 MB and within the scan budget
+            data = f.read(min(MAX_READ, budget["read"]))        # the whole file, up to 64 MB and within the scan budget
             end = data[-TAIL:]
             if st.st_size > len(data):                          # a bigger file: also read its end, for the zip check
                 f.seek(max(0, st.st_size - TAIL))
@@ -366,15 +542,15 @@ def read_file(path, rel, files, skipped, budget):
     except OSError as e:                                        # no permission, a file that vanished: a blind spot, not a crash
         skipped.append((rel, "unreadable: " + (e.strerror or str(e))))
         return
-    budget[0] -= len(data)
-    add_bytes(rel, path.suffix.lower(), data, end, st.st_size, files, skipped, path=path)
+    budget["read"] -= len(data)
+    add_bytes(rel, path.suffix.lower(), data, end, st.st_size, files, skipped, budget, path=path)
 
 
 # 2. Walk the folder: collect what can be read, report everything else
 def walk(root, clone=False):
     files = []      # (path, text, mode): mode is "text" (line numbers) or "strings" (readable runs of a binary)
     skipped = []    # (path, reason): not (fully) read, or lying about its type
-    budget = [MAX_TOTAL]                                        # bytes left to read in this scan
+    budget = {"read": MAX_TOTAL, "unpack": MAX_UNPACK}          # bytes left to read from disk, and to unpack, in this scan
     root_real = os.path.realpath(root)
 
     def onerror(e):                                             # a folder that cannot be listed is a blind spot, never silence
@@ -392,13 +568,12 @@ def walk(root, clone=False):
             elif not (clone and d == ".git" and dirpath == os.fspath(root)):   # only the .git of fattesh's own clone is skipped
                 keep.append(d)
         dirnames[:] = keep
-        in_git = ".git" in Path(dirpath).relative_to(root).parts
         for name in filenames:
             path = Path(dirpath, name)
             rel = str(path.relative_to(root))
             if path.is_symlink():                               # a link can point at ~/.ssh/id_rsa: report it, never open it
                 skipped.append((rel, link_reason(path, root_real)))
-            elif not (in_git and GIT_OBJECT.fullmatch(name)):   # git objects and packs: compressed history, not the skill
+            else:
                 try:
                     size = os.lstat(path).st_size
                 except OSError:
@@ -419,7 +594,8 @@ def owner(rel, skills):
 
 def units(files, skipped):
     names = [entry[0] for entry in files + skipped]             # a SKILL.md that is a link or unreadable still makes a skill
-    skills = sorted({os.path.dirname(rel) for rel in names if os.path.basename(rel) == "SKILL.md"}, key=len, reverse=True)
+    skills = sorted({os.path.dirname(rel) for rel in names if os.path.basename(rel) == "SKILL.md" and "!" not in rel},
+                    key=len, reverse=True)                      # a SKILL.md inside an archive stays with the archive's skill
     out = {}
     for entry in files:
         out.setdefault(owner(entry[0], skills), {"files": [], "skipped": []})["files"].append(entry)
@@ -455,16 +631,37 @@ def normalize(text):
     return text.translate(LOOKALIKE)                            # Cyrillic, Greek and other lookalikes -> Latin
 
 
-def shell_view(text):                                           # what a shell would see: quotes and backslashes inside a word are gone
-    lines = text.split("\n")
-    i = 0
-    while i < len(lines) - 1:
-        j = i
-        while lines[i].endswith("\\") and j + 1 < len(lines):   # a backslash-newline joins two lines; the line count stays the same
+def ansi_c(m):                                                  # bash's $'...' quoting: decode the escapes the way bash does
+    def one(e):
+        x = e.group(1)
+        if x[0] in "xuU" and len(x) > 1:
+            n = int(x[1:], 16)
+            return chr(n) if n < 0x110000 and not 0xD800 <= n < 0xE000 else ""
+        if x[0].isdigit():
+            return chr(int(x, 8) & 0xFF)
+        if x[0] == "c" and len(x) == 2:
+            return chr(ord(x[1]) & 0x1F)
+        return {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": " ", "r": " ", "t": "\t", "v": "\v"}.get(x, x)
+    return ANSI_ESCAPE.sub(one, m.group(1)).replace("\n", " ").replace("\r", " ")   # never a new line: line numbers stay put
+
+
+def shell_view(text):                                           # what a shell would see: quoting, escapes and line breaks inside a word are gone
+    lines, out, i = text.split("\n"), [], 0
+    while i < len(lines):
+        parts, j = [lines[i]], i
+        while parts[-1].endswith("\\") and j + 1 < len(lines):  # a backslash-newline joins two lines
+            parts[-1] = parts[-1][:-1]
             j += 1
-            lines[i], lines[j] = lines[i][:-1] + lines[j], ""
+            parts.append(lines[j])
+        out.append("".join(parts))                              # joined once: linear time
+        out.extend([""] * (j - i))                              # the joined lines stay as empty lines: line numbers do not move
         i = j + 1
-    text = EMPTY_QUOTES.sub("", "\n".join(lines))
+    text = EMPTY_EXPANSION.sub("", ANSI_C.sub(ansi_c, "\n".join(out)))   # $'\x63url' -> curl; cu${IFS:0:0}rl -> curl
+    text = EMPTY_QUOTES.sub("", text)                           # cu''rl -> curl
+    for _ in range(3):                                          # "cu"rl, cu"rl", ~/".ssh"/ -> unquoted; a"b"c"d" needs more than one pass
+        text, n = EDGE_QUOTES.subn(lambda m: m.group(2) or m.group(4), text)
+        if not n:
+            break
     return LETTER_ESCAPE.sub("", INNER_QUOTES.sub(r"\2", text))
 
 
@@ -474,7 +671,7 @@ def load_rules():
         db = tomllib.load(f)
     for r in db["rule"]:
         r["rx"] = re.compile(r["pattern"], re.M)
-        if "prefilter" in r:                                    # trigger words: the full pattern runs only on lines that hold one
+        if "prefilter" in r:                                    # trigger words: the full pattern runs only near one of them
             r["pre"] = re.compile(r["prefilter"], re.M)
     return db["rule"], db.get("filerule", []), db.get("chain", [])
 
@@ -515,7 +712,7 @@ def matches(rule, hay):                                         # (line number, 
 def scan(unit, rules, filerules):
     found = {}                                                  # (rule, file, line) -> finding; a dict dedupes for free
     for rel, raw, mode in unit["files"]:
-        code = mode == "text" and os.path.splitext(rel)[1].lower() in CODE_COMMENTS
+        markers = COMMENT_MARKERS.get(os.path.splitext(rel)[1].lower(), ()) if mode == "text" else ()
         raw = raw.removeprefix("\U0000FEFF")                    # a BOM at the start of a file is normal
         norm = normalize(raw)
         views = {"raw": raw, "norm": norm}
@@ -531,8 +728,8 @@ def scan(unit, rules, filerules):
                     continue                                    # binary bytes are not "invisible characters"; quotes matter for orders
                 for line, start, stop, a, b in matches(rule, hay):
                     where = line if mode == "text" else 0       # inside a binary, a line number means nothing
-                    head = hay[start:min(a, start + 200)].lstrip()   # a comment marker at the start of the line means a comment
-                    comment = code and head.startswith(("#", "//", "/*", "*", "--")) and not head.startswith("#!")
+                    head = hay[start:min(a, start + 200)].lstrip()   # a comment marker of this language at the start of the line
+                    comment = bool(markers) and head.startswith(markers) and not head.startswith("#!")
                     found.setdefault((rule["id"], rel, where),   # the excerpt shows the text around the match (small slices only)
                                      finding(rule, rel, where, hay[max(start, a - 40):min(stop, a + EXCERPT)], mode, hay[a:min(b, a + 300)], comment))
     for rel, reason in unit["skipped"]:
@@ -544,7 +741,7 @@ def scan(unit, rules, filerules):
 
 # 8. Chains: two weak signals together are one strong signal (read secrets + send them out)
 def same_file(pool, needs):                                     # the run command must name the very file that lies about its type
-    liars = {os.path.basename(f["file"]) for f in pool if f["rule"] in needs[0]}
+    liars = {os.path.basename(f["file"].rsplit("!", 1)[-1]) for f in pool if f["rule"] in needs[0]}
     targets = {os.path.basename(t) for f in pool if f["rule"] in needs[1] for t in RUN_TARGET.findall(f["match"])}
     return any(fnmatch.fnmatchcase(liar, t) for liar in liars for t in targets)
 
@@ -554,23 +751,34 @@ def complete(pool, needs):                                      # one finding fo
     return all(ids & set(group) for group in needs)
 
 
-def chains(findings, chain_rules, extra=()):
+def prose(f, named):                                            # reference prose (a doc, a PDF, a part of an Office file), unless the skill names it
+    outer, inner = f["file"].split("!", 1)[0], f["file"].rsplit("!", 1)[-1]
+    doc = os.path.splitext(inner)[1].lower() in DOCS or ("!" in f["file"] and os.path.splitext(outer)[1].lower() in OFFICE)
+    return doc and os.path.basename(f["file"]) != "SKILL.md" and os.path.normpath(outer) not in named
+
+
+def chains(findings, chain_rules, extra=(), named=frozenset()):
     pool = [f for f in findings + list(extra) if not f["comment"]]   # a code comment never runs: it is no half of a stealer
+    by_file = {}
+    for f in pool:
+        by_file.setdefault(f["file"], []).append(f)
+    core = [f for f in pool if not prose(f, frozenset())]      # SKILL.md and its scripts
+    docs = [fs for fs in by_file.values() if prose(fs[0], frozenset()) and not prose(fs[0], named)]   # the docs they name
     out = []
     for c in chain_rules:
         if not complete(pool, c["needs"]):
             continue
-        in_one_file = any(complete([f for f in pool if f["file"] == name], c["needs"]) for name in {f["file"] for f in pool})
-        core = [f for f in pool if os.path.basename(f["file"]) == "SKILL.md" or os.path.splitext(f["file"])[1].lower() not in DOCS]
-        if c.get("scope") == "file":
-            ok = in_one_file                                    # hidden text and the order it hides live in the same file
-        else:
-            ok = in_one_file or complete(core, c["needs"])      # or across SKILL.md and scripts, never across two reference docs
-        if ok and c.get("same_file"):
-            ok = same_file(pool, c["needs"])
-        if ok:
-            ids = {f["rule"] for f in pool}
-            out.append(finding(c, "", 0, "rules: " + " + ".join(i for g in c["needs"] for i in g if i in ids), "chain"))
+        groups = list(by_file.values())                         # the pieces of a chain must belong together: one file...
+        if c.get("scope") != "file":                            # ...or SKILL.md and its scripts, with at most ONE doc they name:
+            groups += [core] + [core + d for d in docs]         # two docs never chain, even when SKILL.md lists them both
+        for g in groups:
+            if complete(g, c["needs"]) and (not c.get("same_file") or same_file(g, c["needs"])):
+                parts = []
+                for group in c["needs"]:                        # where each half was found
+                    f = next(f for f in g if f["rule"] in group)
+                    parts.append("%s (%s)" % (f["rule"], f["file"] or "?"))
+                out.append(finding(c, "", 0, " + ".join(parts), "chain"))
+                break
     return findings + out
 
 
@@ -624,6 +832,29 @@ def blind_spots(skipped):
     return counts, len(rels)
 
 
+def named_paths(unit, wanted):                                  # repo paths that the unit's text names: (every name, names from SKILL.md and scripts)
+    every, core = set(), set()
+    for rel, text, mode in unit["files"]:
+        if mode != "text":
+            continue
+        here = os.path.dirname(rel)
+        bases = [here]
+        while here:                                             # the file's folder and every folder above it: ../x, ${CLAUDE_PLUGIN_ROOT}/x
+            here = os.path.dirname(here)
+            bases.append(here)
+        from_core = os.path.basename(rel) == "SKILL.md" or os.path.splitext(rel)[1].lower() not in DOCS
+        names = {VAR_PREFIX.sub("", t.strip("\"'`")) for t in RUN_TARGET.findall(text) + NAMED.findall(text)}
+        for t in names:
+            if os.path.basename(t) not in wanted:
+                continue                                        # only files with findings can matter: skip the rest cheaply
+            for base in bases:
+                p = os.path.normpath(os.path.join(base, t))
+                every.add(p)
+                if from_core:
+                    core.add(p)
+    return every, core
+
+
 def scan_folder(root, rules, filerules, chain_rules, clone=False):
     files, skipped = walk(root, clone)
     groups = units(files, skipped)
@@ -632,12 +863,13 @@ def scan_folder(root, rules, filerules, chain_rules, clone=False):
         if name != LOOSE and md not in {rel for rel, _, mode in unit["files"] if mode == "text"}:
             unit["skipped"].append((md, "skill file not read: its SKILL.md is not plain text"))
     scanned = {name: scan(unit, rules, filerules) for name, unit in groups.items()}
-    loose = scanned.get(LOOSE, [])
+    wanted = {os.path.basename(f["file"].split("!", 1)[0]) for fs in scanned.values() for f in fs if f["file"]}
     results = []
     for name, unit in sorted(groups.items()):
-        named = {os.path.basename(t) for rel, text, mode in unit["files"] if mode == "text" for t in RUN_TARGET.findall(text)}
-        extra = [] if name == LOOSE else [f for f in loose if os.path.basename(f["file"]) in named]   # only loose files the skill names
-        findings = chains(scanned[name], chain_rules, extra)
+        every, core = named_paths(unit, wanted)
+        extra = [f for other, fs in scanned.items() if other != name for f in fs    # files of other units that this one names by path
+                 if f["file"] and os.path.normpath(f["file"].split("!", 1)[0]) in every]
+        findings = chains(scanned[name], chain_rules, extra, frozenset(core))
         findings.sort(key=lambda f: (-f["weight"], f["file"], f["line"]))   # strongest evidence first
         risk, confidence, verdict = score(findings, unit)
         if name == LOOSE and not findings:
