@@ -6,7 +6,7 @@ A static scanner for Claude skills (and any agent skill built around a `SKILL.md
 
 ```
 $ fattesh tests/fixtures
-fattesh 0.3.0 · tests/fixtures @ local · 2 skills · 6 files read · 0 executed
+fattesh 0.4.0 · tests/fixtures @ local · 2 skills · 6 files read · 0 executed
 
 clean-skill ── RISK 0/100 ── CONFIDENCE 100% ── no red flags found
 
@@ -60,10 +60,10 @@ Exit code: `0` no skill at risk ≥ 50 · `1` at least one is · `2` the tool fa
 
 ## How it works
 
-1. **Walk** every file. Symlinks are reported, never opened (a link to `~/.ssh/id_rsa` is an attack). **A file's type comes from its bytes, checked strictly against its name**: real images, sounds, videos and fonts are ignored; programs, archives and unknown binaries are reported as blind spots; a `.png` that is really a script, a fake Git LFS header, a fake UTF-16 mark, or an image with a zip glued to its end (`python3 logo.png` runs it) is reported as an attack. **A type never means "unread"**: the readable text inside every binary is scanned too, so a script behind a fake header is still found.
+1. **Walk** every file. Symlinks are reported, never opened (a link to `~/.ssh/id_rsa` is an attack). **A file's type comes from its bytes, checked strictly against its name**: real images, sounds, videos and fonts are ignored; programs, archives and unknown binaries are reported as blind spots; a `.png` that is really a script, a fake Git LFS header, a fake UTF-16 mark, or an image with a zip glued to its end (`python3 logo.png` runs it) is reported as an attack. **A type never means "unread"**: files are read whole (up to 64 MB), the readable text inside every binary is scanned, archives (zip, tar, gz, `.skill` packages) are unpacked in memory and every file inside is scanned, and the compressed text of PDFs is inflated.
 2. **Normalize** the text so hiding fails: invisible and bidi characters removed, Unicode tag characters decoded to ASCII, fullwidth and Cyrillic look-alike letters mapped to Latin.
-3. **Match** a signature database (`rules.toml`, 26 rules + 12 file rules + 4 chains in 7 families: hide, hijack, steal, fetch, destroy, persist, escalate). Each rule is one regex with an example that the tests prove it catches.
-4. **Chain** weak signals into strong ones: reads secrets + sends data out = credential stealer.
+3. **Match** a signature database (`rules.toml`, 27 rules + 15 file rules + 4 chains in 7 families: hide, hijack, steal, fetch, destroy, persist, escalate). Each rule is one regex with an example that the tests prove it catches.
+4. **Chain** weak signals into strong ones: reads secrets + sends data out = credential stealer. The pieces must belong together (the same file, or SKILL.md and its scripts), so a big documentation skill that quotes attacks does not chain itself into "dangerous".
 5. **Score** with a noisy-OR over the best weight per rule: `risk = 100 × (1 − Π(1 − w))`. A new finding can only raise the risk.
 
 Details, function by function: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
@@ -75,7 +75,8 @@ Details, function by function: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 - The rules are loaded from the tool's own folder, never from the scanned one. The shebang runs Python in isolated mode (`-I`), so a planted `json.py` in the folder you scan cannot hijack it.
 - Every string from the target passes through `safe()` before it reaches your terminal: escape codes and bidi characters are shown as `<U+XXXX>`, hidden tag text is shown decoded, and known API-key shapes are redacted.
 - A folder it cannot read is listed as a blind spot; a target it cannot read, or a crash, exits `2` with "NOT SCANNED, treat as dangerous", never `0`.
-- Every release is attacked before it ships: an adversarial review of v0.2 found 8 ways to hide a payload (a script behind image magic bytes, a fake UTF-16 mark, a fake Git LFS header...). Each one is now a regression test.
+- Every release is attacked before it ships. Two adversarial review rounds (each claim reproduced by a second agent) found 16 ways to hide a payload or raise a false alarm: a script behind image magic bytes, a fake UTF-16 mark with NUL bytes sprinkled in, a fake Git LFS header, a payload in the unread middle of a big PNG, a `.git` folder that runs a command on `git status`, `bash < logo.png`... Each one is now a regression test.
+- fattesh's own regexes are tested against catastrophic backtracking, so a hostile file cannot freeze a scan.
 
 ## Results on real skills
 
@@ -83,12 +84,14 @@ Details, function by function: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 
 | Verdict | Skills | Share |
 |---|---|---|
-| no red flags found | 617 | 93.9% |
-| REVIEW | 36 | 5.5% |
-| SUSPICIOUS | 4 | 0.6% |
+| no red flags found | 620 | 94.4% |
+| REVIEW | 30 | 4.6% |
+| SUSPICIOUS | 7 | 1.1% |
 | DANGEROUS | 0 | 0% |
 
-The 4 suspicious ones deserve a human look anyway: `curl | sh` plus crontab in a cloud-platform skill, eval harnesses that run with `--dangerously-skip-permissions`, and a skill that says it overrides the system prompt.
+The 7 suspicious ones deserve a human look anyway: `curl | sh` installers next to uploads, eval harnesses that run with `--dangerously-skip-permissions`, and a skill that says it overrides the system prompt.
+
+Speed: about 1 s per MB of text. A typical skill takes well under a second; Anthropic's 20-skill repo takes about 10 s including the clone; the 657 skills above take under 2 minutes.
 
 The baseline also chose the rules. A naive "silently / secretly" rule would flag 122 of the 657 benign skills, so it is not in the database. No benign skill contains Unicode tag characters, base64 piped to a shell, or text addressed to "AI reviewers", so those rules carry high weights.
 
@@ -96,7 +99,8 @@ The baseline also chose the rules. A naive "silently / secretly" rule would flag
 
 - **It reads patterns, not meaning.** A defensive document that quotes `curl | sh` or "ignore previous instructions" as something to avoid scores like an attack (Anthropic's own `claude-api` skill reaches SUSPICIOUS for this reason, at 45% confidence). An attacker who writes a purely semantic instruction with no known keyword gets through. Next step: an optional local LLM judge (Ollama) that can only *add* findings.
 - **It cannot see what arrives later.** A script that downloads its payload at run time looks clean except for the download itself.
-- Programs, archives, PDFs and text past 1 MB are not read; they lower confidence and are listed. Images are not read either: text drawn inside a picture is invisible to fattesh (but not to a multimodal model).
+- Compiled programs, encrypted or nested archives and bytes past 64 MB are not read; they lower confidence and are listed. Text drawn inside a picture is invisible to fattesh (but not to a multimodal model).
+- Chains need their pieces close together: a stealer whose halves sit in two separate reference documents shows as two HIGH findings (SUSPICIOUS), not as one CRITICAL chain.
 
 ## Tests
 
@@ -104,7 +108,7 @@ The baseline also chose the rules. A naive "silently / secretly" rule would flag
 python3 -m unittest -v
 ```
 
-31 tests: every rule's example must trigger it; `safe()`, tag decoding, symlink chains, file types from bytes (image, sound, program, archive, polyglot, disguised script, FIFO, unreadable folder), one test per evasion found by the adversarial review, the CLI (JSON, escaped target names, exit codes), the GitHub validator, the score, the evil and clean fixtures, a timing test against catastrophic regex backtracking, and a check that the repo's own source contains no raw invisible character. The fixtures in `tests/fixtures/` are inert: every host ends in `.invalid` and nothing is executable.
+41 tests: every rule's example must trigger it; `safe()`, tag decoding, symlink chains, file types from bytes (image, sound, program, archive, polyglot, disguised script, FIFO, unreadable folder), one test per evasion found by the two adversarial review rounds, the CLI (JSON, escaped target names, exit codes), the GitHub validator, the score, the evil and clean fixtures, a timing test against catastrophic regex backtracking, and a check that the repo's own source contains no raw invisible character. The fixtures in `tests/fixtures/` are inert: every host ends in `.invalid` and nothing is executable.
 
 ## License
 
