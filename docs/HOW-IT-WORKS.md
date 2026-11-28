@@ -7,7 +7,7 @@
 Standard library only. The important constants:
 
 - `RULES`: the path of `rules.toml`, built from the script's own folder (`__file__`). The tool never loads rules from the folder it scans, so a malicious repo cannot ship an empty rule file.
-- `MAX_FILE`: at most 1 MB of a text file is read. The rest is a blind spot.
+- `MAX_FILE`, `TAIL`: the first 1 MB and the last 128 KB of a file are read. The middle of a bigger file is a blind spot.
 - `MEDIA`, `MEDIA_MAGIC`, `WEAK_MAGIC`: file names that promise an image, a sound, a video, a font or a PDF, and the first bytes that prove it.
 - `EXECUTABLE`, `CODE_EXT`, `ARCHIVE`: the first bytes of programs (ELF, Windows, macOS, Java, WebAssembly) and archives (zip, gzip, tar, 7z...), plus extensions of compiled code and pickles.
 - `TAGS`: a table that maps each Unicode tag character (U+E0020 to U+E007E) to the ASCII character it hides. U+E0041 hides "A".
@@ -17,22 +17,22 @@ Standard library only. The important constants:
 
 All of these characters are written as escapes (`\U0000202E`) in the source. A test checks that no source file contains a raw invisible character: a security tool must not hide anything from its own reader.
 
-## 2. `walk(root, clone)` and `sniff()`
+## 2. `walk()`, `read_file()` and `sniff()`
 
-Visits every file under the target with `os.walk`.
+Visits every file under the target with `os.walk`. The rule behind this step: **a file type never means "unread"**.
 
-- A symlink is never opened. The tool reads the link text with `os.readlink` and reports it. A link that points outside the scanned folder is a strong finding, because a skill can make the model read `~/.ssh/id_rsa` as a "reference file".
-- A FIFO or a device file is never opened (opening a FIFO waits forever). Every other file is opened with `O_NOFOLLOW | O_NONBLOCK`.
-- `.git/` is skipped. In a local folder, `__pycache__/` is skipped too: it is your own Python's cache. In a GitHub clone it is scanned, because a shipped `.pyc` can run instead of the `.py` you read.
-- **The type comes from the bytes, not the name**, because the attacker chooses the name:
-  - A NUL byte in the first 8 KB means "not text". `sniff()` then looks at the first bytes: a program or a pickle is `executable`, a zip or tar is `archive`, a real image, sound, video or font is media and is **not reported**, a PDF is a `document` blind spot, anything else is `binary`.
-  - A real image or sound with a zip archive at its end is a `polyglot`: viewers show the picture, but `python3 file.png` runs the Python inside. The tool checks the last 64 KB for the zip end record.
-  - A file named `.png` or `.ogg` that contains text is a `mismatch`: a script dressed as media. It is reported **and** scanned as text.
-  - A `.sh`, `.py` or `.md` file (or a file that starts with `#!`) that contains a NUL byte is also a `mismatch`, and is scanned anyway: one NUL byte must not hide a script.
-  - UTF-16 text is decoded as text. A Git LFS pointer is a blind spot: the real file was not downloaded.
-- Bytes are decoded with `errors="replace"`, so bad bytes become `?` marks instead of crashing the scan.
+- **Folders.** A folder that cannot be listed (no permission) is an `unreadable` blind spot. If the target itself cannot be listed, the scan stops with NOT SCANNED and exit 2: an empty result must never look clean. A real git database (`.git` with `HEAD` and `objects/`) is skipped; a folder that only calls itself `.git` is scanned. `__pycache__` is always scanned.
+- **Symlinks** are never opened. The tool reads the link text and resolves the whole chain of links with `realpath` (which never opens the end). A link that ends outside the scanned folder is a strong finding, because a skill can make the model read `~/.ssh/id_rsa` as a "reference file".
+- **Special files.** A FIFO or a device is never opened (opening a FIFO waits forever). Every file is opened with `O_NOFOLLOW | O_NONBLOCK`. The tool reads the first 1 MB and, for a bigger file, the last 128 KB.
+- **The type comes from the bytes, checked against the name** (`is_media()`, `sniff()`). Each signature counts only for its own extensions and is checked strictly: a PNG needs its IHDR chunk, an MP3 needs a real frame sync, a font needs a sane table count (`true` is also a shell command). Then:
+  - real images, sounds, videos and fonts: not reported;
+  - programs, pickles and `.pyc` files: `executable`; a timestamp `.pyc` next to its `.py` in `__pycache__`: `compiled cache` (weaker);
+  - zip, tar, gzip...: `archive`; a PDF: `document`; anything else with a NUL byte: `binary`;
+  - a real image or sound with a zip end record in its last 128 KB: `polyglot` (`python3 logo.png` runs it).
+- **Lies are reported as `mismatch`**: text in a `.png`, a program or archive named `.png` or `.sh`, a Git LFS header on a file that is not a real pointer (a real one is under 1 KB and matches the exact grammar), a UTF-16 mark in front of text that is not UTF-16.
+- **Everything is scanned as text anyway.** Text files are decoded (UTF-8, or UTF-16 with or without a mark). The end of a big text file is scanned too. For every other file, the readable ASCII runs (like `strings`) are scanned with the plain-text rules. A script hidden behind a fake header is found, whatever the header says.
 
-Returns `files` (path, text) and `skipped` (path, reason).
+Returns `files` (path, text, mode) and `skipped` (path, reason). The mode is `text`, `tail` (end of a big file) or `strings` (readable runs of a binary).
 
 ## 3. `units()` and `owner()`
 
@@ -70,6 +70,8 @@ Reads `rules.toml` with `tomllib` and compiles each pattern once. There are thre
 Runs every rule over every file of one unit.
 
 - `hide-*` rules have `raw = true`: they look at the raw text, because the invisible characters are the evidence. Every other rule looks at the normalized text.
+- The readable runs of a binary file only get the plain-text rules: binary bytes are not "invisible characters".
+- Inside a binary or at the end of a big file, a line number means nothing, so the report shows `(inside)` or `(end)` instead.
 - The line number is found by counting newlines between matches.
 - Findings go into a dict keyed by (rule, file, line), so one line gives one finding per rule.
 
@@ -87,7 +89,7 @@ A weak signal alone is common in normal skills; together they are not.
 1. Keep the best weight for each rule. A rule that hits 40 times counts once.
 2. Noisy-OR: the chance that every finding is a false alarm is the product of `(1 - w)`. Risk is the opposite: `100 * (1 - product)`. Adding a finding can only raise the risk.
 3. Without one critical signal (weight 0.75 or more) or a chain, the risk stops at 79. Many unrelated HIGH hits in a big document are not proof.
-4. Confidence: when risk is 50 or more, the strength of the best evidence. Below 50, the share of files actually read (real media does not count against it).
+4. Confidence: when risk is 50 or more, the strength of the best evidence. Below 50, the share of files fully read (real media does not count against it; a partly read file does not count as read).
 
 ## 10. `scan_folder()` and `blind_spots()`
 
@@ -104,7 +106,7 @@ Prints the header (`0 executed` is always true), then one block per skill: verdi
 
 ## 13. `main()`
 
-Reads the command line, loads the rules, scans each target, prints the report or JSON, and sets the exit code: `0` clean, `1` some skill at risk 50 or more, `2` the tool failed. Any crash ends with "NOT SCANNED, treat as dangerous" and exit `2`, never `0`.
+Reads the command line, loads the rules, scans each target, prints the report or JSON (one JSON document, a list when there are several targets), and sets the exit code: `0` clean, `1` some skill at risk 50 or more, `2` the tool failed. Any crash ends with "NOT SCANNED, treat as dangerous" and exit `2`, never `0`.
 
 ## Adding a rule
 

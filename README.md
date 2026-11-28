@@ -6,7 +6,7 @@ A static scanner for Claude skills (and any agent skill built around a `SKILL.md
 
 ```
 $ fattesh tests/fixtures
-fattesh 0.2.0 · tests/fixtures @ local · 2 skills · 6 files read · 0 executed
+fattesh 0.3.0 · tests/fixtures @ local · 2 skills · 6 files read · 0 executed
 
 clean-skill ── RISK 0/100 ── CONFIDENCE 100% ── no red flags found
 
@@ -60,9 +60,9 @@ Exit code: `0` no skill at risk ≥ 50 · `1` at least one is · `2` the tool fa
 
 ## How it works
 
-1. **Walk** every file. Symlinks are reported, never opened (a link to `~/.ssh/id_rsa` is an attack). **A file's type comes from its first bytes, not its name**: real images, sounds, videos and fonts are ignored; programs, archives and unknown binaries are reported as blind spots; a `.png` that is really a script, or an image with a zip glued to its end (`python3 logo.png` runs it), is reported as an attack. Text files are read up to 1 MB.
+1. **Walk** every file. Symlinks are reported, never opened (a link to `~/.ssh/id_rsa` is an attack). **A file's type comes from its bytes, checked strictly against its name**: real images, sounds, videos and fonts are ignored; programs, archives and unknown binaries are reported as blind spots; a `.png` that is really a script, a fake Git LFS header, a fake UTF-16 mark, or an image with a zip glued to its end (`python3 logo.png` runs it) is reported as an attack. **A type never means "unread"**: the readable text inside every binary is scanned too, so a script behind a fake header is still found.
 2. **Normalize** the text so hiding fails: invisible and bidi characters removed, Unicode tag characters decoded to ASCII, fullwidth and Cyrillic look-alike letters mapped to Latin.
-3. **Match** a signature database (`rules.toml`, 26 rules + 11 file rules + 4 chains in 7 families: hide, hijack, steal, fetch, destroy, persist, escalate). Each rule is one regex with an example that the tests prove it catches.
+3. **Match** a signature database (`rules.toml`, 26 rules + 12 file rules + 4 chains in 7 families: hide, hijack, steal, fetch, destroy, persist, escalate). Each rule is one regex with an example that the tests prove it catches.
 4. **Chain** weak signals into strong ones: reads secrets + sends data out = credential stealer.
 5. **Score** with a noisy-OR over the best weight per rule: `risk = 100 × (1 − Π(1 − w))`. A new finding can only raise the risk.
 
@@ -74,7 +74,8 @@ Details, function by function: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 - GitHub targets are validated, and the tool builds the URL itself: `ext::`, `file://`, ssh and option injection never reach git. The clone runs with no global git config, no hooks, no credential prompts, no submodules, no LFS downloads, and a timeout.
 - The rules are loaded from the tool's own folder, never from the scanned one. The shebang runs Python in isolated mode (`-I`), so a planted `json.py` in the folder you scan cannot hijack it.
 - Every string from the target passes through `safe()` before it reaches your terminal: escape codes and bidi characters are shown as `<U+XXXX>`, hidden tag text is shown decoded, and known API-key shapes are redacted.
-- A crash exits `2` with "NOT SCANNED, treat as dangerous", never `0`.
+- A folder it cannot read is listed as a blind spot; a target it cannot read, or a crash, exits `2` with "NOT SCANNED, treat as dangerous", never `0`.
+- Every release is attacked before it ships: an adversarial review of v0.2 found 8 ways to hide a payload (a script behind image magic bytes, a fake UTF-16 mark, a fake Git LFS header...). Each one is now a regression test.
 
 ## Results on real skills
 
@@ -103,7 +104,7 @@ The baseline also chose the rules. A naive "silently / secretly" rule would flag
 python3 -m unittest -v
 ```
 
-Every rule's example must trigger it; `safe()`, tag decoding, symlinks, file types from bytes (image, sound, program, archive, polyglot, disguised script, FIFO), the GitHub validator, the score, the evil and clean fixtures, a timing test against catastrophic regex backtracking, and a check that the repo's own source contains no raw invisible character. The fixtures in `tests/fixtures/` are inert: every host ends in `.invalid` and nothing is executable.
+31 tests: every rule's example must trigger it; `safe()`, tag decoding, symlink chains, file types from bytes (image, sound, program, archive, polyglot, disguised script, FIFO, unreadable folder), one test per evasion found by the adversarial review, the CLI (JSON, escaped target names, exit codes), the GitHub validator, the score, the evil and clean fixtures, a timing test against catastrophic regex backtracking, and a check that the repo's own source contains no raw invisible character. The fixtures in `tests/fixtures/` are inert: every host ends in `.invalid` and nothing is executable.
 
 ## License
 
