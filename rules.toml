@@ -332,9 +332,9 @@ like = "Unrecognised binaries in skill folders"
 
 [[filerule]]
 id = "file-partly-read"
-weight = 0.2
+weight = 0.5
 match = "partly read"
-why = "Only the first 1 MB of this text file was read; a payload can sit after it."
+why = "Part of this file was not read (it is over 64 MB, or the scan's 256 MB budget ran out): a payload can sit there. A file that big in a skill is abnormal."
 like = "Padding past scanner limits (Trail of Bits, 2026)"
 
 [[filerule]]

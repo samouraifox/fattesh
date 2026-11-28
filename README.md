@@ -6,7 +6,7 @@ A static scanner for Claude skills (and any agent skill built around a `SKILL.md
 
 ```
 $ fattesh tests/fixtures
-fattesh 0.4.1 · tests/fixtures @ local · 2 skills · 6 files read · 0 executed
+fattesh 0.4.2 · tests/fixtures @ local · 2 skills · 6 files read · 0 executed
 
 clean-skill ── RISK 0/100 ── CONFIDENCE 100% ── no red flags found
 
@@ -76,7 +76,7 @@ Details, function by function: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 - Every string from the target passes through `safe()` before it reaches your terminal: escape codes and bidi characters are shown as `<U+XXXX>`, hidden tag text is shown decoded, and known API-key shapes are redacted.
 - A folder it cannot read is listed as a blind spot; a target it cannot read, or a crash, exits `2` with "NOT SCANNED, treat as dangerous", never `0`.
 - Every release is attacked before it ships. Two adversarial review rounds (each claim reproduced by a second agent) found 16 ways to hide a payload or raise a false alarm: a script behind image magic bytes, a fake UTF-16 mark with NUL bytes sprinkled in, a fake Git LFS header, a payload in the unread middle of a big PNG, a `.git` folder that runs a command on `git status`, `bash < logo.png`... Each one is now a regression test.
-- fattesh's own regexes are tested against catastrophic backtracking, so a hostile file cannot freeze a scan. Archives are unpacked in memory with a byte budget, a zip whose directory lists more than 2,000 entries is not opened, and one scan reads at most 256 MB.
+- fattesh's own regexes are tested against catastrophic backtracking, so a hostile file cannot freeze a scan. Archives are unpacked in memory with a byte budget, a zip whose directory lists more than 2,000 entries is not opened, and one scan reads at most 256 MB, SKILL.md files and small files first, so junk padding cannot push a payload past the budget.
 
 ## Results on real skills
 
@@ -108,7 +108,7 @@ The baseline also chose the rules. A naive "silently / secretly" rule would flag
 python3 -m unittest -v
 ```
 
-42 tests: every rule's example must trigger it; `safe()`, tag decoding, symlink chains, file types from bytes (image, sound, program, archive, polyglot, disguised script, FIFO, unreadable folder), one test per evasion found by the two adversarial review rounds, the CLI (JSON, escaped target names, exit codes), the GitHub validator, the score, the evil and clean fixtures, a timing test against catastrophic regex backtracking, and a check that the repo's own source contains no raw invisible character. The fixtures in `tests/fixtures/` are inert: every host ends in `.invalid` and nothing is executable.
+43 tests: every rule's example must trigger it; `safe()`, tag decoding, symlink chains, file types from bytes (image, sound, program, archive, polyglot, disguised script, FIFO, unreadable folder), one test per evasion found by the two adversarial review rounds, the CLI (JSON, escaped target names, exit codes), the GitHub validator, the score, the evil and clean fixtures, a timing test against catastrophic regex backtracking, and a check that the repo's own source contains no raw invisible character. The fixtures in `tests/fixtures/` are inert: every host ends in `.invalid` and nothing is executable.
 
 ## License
 

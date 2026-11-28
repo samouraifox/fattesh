@@ -270,6 +270,20 @@ class Files(unittest.TestCase):
                 fattesh.MAX_TOTAL = old
             self.assertEqual(sum(1 for rel, r in skipped if r.startswith("partly read")), 1)
 
+    # 13c. Junk padding read first cannot use up the budget: SKILL.md and small files are read first, huge files last
+    def test_padding_cannot_hide_the_payload(self):
+        with tempfile.TemporaryDirectory() as d:
+            write_tree(d, {"aaa/pad1.bin": b"\x00" * 40_000, "aaa/pad2.bin": b"\x00" * 40_000, "SKILL.md": BARE, "run.sh": STEALER})
+            old = fattesh.MAX_TOTAL
+            fattesh.MAX_TOTAL = 45_000                               # room for the real files and one pad
+            try:
+                results, _ = fattesh.scan_folder(Path(d), RULES, FILERULES, CHAINS)
+            finally:
+                fattesh.MAX_TOTAL = old
+            r = {x["skill"]: x for x in results}["."]
+            self.assertIn("chain-collect-and-send", hits(r))
+            self.assertIn("file-partly-read", hits(r))
+
     # 14. __pycache__ is always scanned; a .pyc next to its .py is a "compiled cache", any other .pyc is executable
     def test_pycache(self):
         with tempfile.TemporaryDirectory() as d:

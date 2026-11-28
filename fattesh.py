@@ -29,7 +29,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 RULES = Path(__file__).resolve().parent / "rules.toml"          # loaded from the tool's own folder, never from the scanned one
 MAX_READ = 64_000_000                                           # bytes read from one file (or unpacked from one archive); the rest is a blind spot
 MAX_TEXT = 16_000_000                                           # bytes of a text file scanned line by line; the rest still gets the strings view
@@ -342,6 +342,8 @@ def add_bytes(rel, ext, data, end, size, files, skipped, path=None, depth=0):
         skipped.append((rel, kind))
     if size > len(data):
         skipped.append((rel, "partly read: first %d of %d bytes" % (len(data), size)))
+        if end:
+            files.append((rel, strings(end, end.replace(b"\x00", b"")), "strings"))   # the end of a huge file is read too
 
 
 # 2h. Read one regular file
@@ -380,6 +382,7 @@ def walk(root, clone=False):
             raise e                                             # the target itself cannot be read: NOT SCANNED, exit 2
         skipped.append((os.path.relpath(e.filename, root), "unreadable: " + (e.strerror or str(e))))
 
+    todo = []                                                   # (priority, size, rel, path): read SKILL.md first, then small files
     for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
         keep = []
         for d in dirnames:
@@ -396,7 +399,13 @@ def walk(root, clone=False):
             if path.is_symlink():                               # a link can point at ~/.ssh/id_rsa: report it, never open it
                 skipped.append((rel, link_reason(path, root_real)))
             elif not (in_git and GIT_OBJECT.fullmatch(name)):   # git objects and packs: compressed history, not the skill
-                read_file(path, rel, files, skipped, budget)
+                try:
+                    size = os.lstat(path).st_size
+                except OSError:
+                    size = 0                                    # read_file() reports the error
+                todo.append((name != "SKILL.md", size, rel, path))
+    for _, _, rel, path in sorted(todo):                        # junk padding cannot push the real files past the budget
+        read_file(path, rel, files, skipped, budget)
     return files, skipped
 
 
